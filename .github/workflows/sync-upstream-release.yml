@@ -1,0 +1,195 @@
+name: Sync Upstream Release
+
+on:
+  schedule:
+    - cron: '0 2,14 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Specific upstream release tag to sync (leave empty for latest)'
+        required: false
+        default: ''
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve auth token
+        id: auth
+        env:
+          HAS_PAT: ${{ secrets.SYNC_PAT != '' }}
+        run: |
+          if [ "$HAS_PAT" = "true" ]; then
+            echo "using_pat=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "using_pat=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Determine target upstream release tag
+        id: target
+        env:
+          INPUT_TAG: ${{ github.event.inputs.upstream_tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            UPSTREAM_TAG="$INPUT_TAG"
+          else
+            UPSTREAM_TAG=$(curl -fsSL "https://api.github.com/repos/tiann/KernelSU/releases/latest" | jq -r '.tag_name')
+          fi
+
+          if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ] || [[ "$UPSTREAM_TAG" != v* ]]; then
+            echo "::error::Invalid upstream tag: $UPSTREAM_TAG"
+            exit 1
+          fi
+
+          CUSTOM_TAG="${UPSTREAM_TAG}-custom"
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "custom_tag=$CUSTOM_TAG" >> "$GITHUB_OUTPUT"
+          echo "Target upstream release: $UPSTREAM_TAG -> $CUSTOM_TAG"
+
+      - name: Check if already synced
+        id: check
+        env:
+          CUSTOM_TAG: ${{ steps.target.outputs.custom_tag }}
+          UPSTREAM_TAG: ${{ steps.target.outputs.upstream_tag }}
+        run: |
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${CUSTOM_TAG}")" ]; then
+            echo "already_synced=true" >> "$GITHUB_OUTPUT"
+            echo "Already synced ${UPSTREAM_TAG} -> ${CUSTOM_TAG}."
+          else
+            echo "already_synced=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream release tag and publish
+        if: steps.check.outputs.already_synced != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.target.outputs.upstream_tag }}
+          CUSTOM_TAG: ${{ steps.target.outputs.custom_tag }}
+          USING_PAT: ${{ steps.auth.outputs.using_pat }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch https://github.com/tiann/KernelSU.git "refs/tags/${UPSTREAM_TAG}:refs/tags/upstream-${UPSTREAM_TAG}" --no-tags
+
+          set +e
+          git merge --no-edit "refs/tags/upstream-${UPSTREAM_TAG}"
+          MERGE_RC=$?
+          set -e
+
+          if [ "$MERGE_RC" -ne 0 ]; then
+            CONFLICT_FILES=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort || true
+
+            EXISTING=$(gh issue list --state open --search "in:title Sync conflict: ${UPSTREAM_TAG}" --json number --jq 'length')
+            if [ "$EXISTING" -eq 0 ]; then
+              CONFLICT_FILES="$CONFLICT_FILES" python3 -c '
+          import os, textwrap
+          u = os.environ["UPSTREAM_TAG"]
+          c = os.environ["CUSTOM_TAG"]
+          srv = os.environ["GITHUB_SERVER_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          rid = os.environ["GITHUB_RUN_ID"]
+          run_url = f"{srv}/{repo}/actions/runs/{rid}"
+          conflicts = os.environ.get("CONFLICT_FILES", "").strip()
+          msg = textwrap.dedent(f"""\
+              自动同步上游 Release `{u}` 时发生合并冲突，已自动中止合入以保护 `main` 分支。
+
+              - 上游发布页: https://github.com/tiann/KernelSU/releases/tag/{u}
+              - 工作流运行: {run_url}
+
+              ### 冲突文件
+              ```
+              {conflicts}
+              ```
+
+              ### 本地手动解决命令
+              ```bash
+              git checkout main
+              git pull origin main
+              git fetch https://github.com/tiann/KernelSU.git "refs/tags/{u}:refs/tags/upstream-{u}" --no-tags
+              git merge "refs/tags/upstream-{u}"
+              # 解决冲突并保留自定义修改后:
+              git commit
+              git tag -a "{c}" -m "Sync upstream {u} with custom patches"
+              git push origin main "{c}"
+              ```
+          """)
+          with open("issue_body.md", "w", encoding="utf-8") as f:
+              f.write(msg)
+          '
+              gh issue create --title "Sync conflict: ${UPSTREAM_TAG}" --body-file issue_body.md
+            fi
+            exit 1
+          fi
+
+          git tag -a "${CUSTOM_TAG}" -m "Sync upstream ${UPSTREAM_TAG} with custom patches"
+
+          set +e
+          git push origin main "${CUSTOM_TAG}" 2>push_err.log
+          PUSH_RC=$?
+          set -e
+
+          if [ "$PUSH_RC" -ne 0 ]; then
+            EXISTING=$(gh issue list --state open --search "in:title Sync push requires SYNC_PAT: ${UPSTREAM_TAG}" --json number --jq 'length')
+            if [ "$EXISTING" -eq 0 ]; then
+              python3 -c '
+          import os, textwrap
+          u = os.environ["UPSTREAM_TAG"]
+          c = os.environ["CUSTOM_TAG"]
+          srv = os.environ["GITHUB_SERVER_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          rid = os.environ["GITHUB_RUN_ID"]
+          run_url = f"{srv}/{repo}/actions/runs/{rid}"
+          with open("push_err.log", "r", encoding="utf-8", errors="replace") as f:
+              err = f.read().strip()
+          msg = textwrap.dedent(f"""\
+              合入上游 `{u}` 无冲突，但推送到 `origin` 失败（通常是因为上游修改了 `.github/workflows/*` 而仓库尚未配置带 `workflow` 权限的 `SYNC_PAT`）。
+
+              - 上游发布页: https://github.com/tiann/KernelSU/releases/tag/{u}
+              - 工作流运行: {run_url}
+
+              ### 推送错误输出
+              ```
+              {err}
+              ```
+
+              ### 处理方式（二选一）
+              1. 在仓库 Secrets 中添加 classic PAT `SYNC_PAT`（勾选 `repo` 与 `workflow` 权限）后重新触发工作流；
+              2. 或在本地执行：
+              ```bash
+              git checkout main
+              git pull origin main
+              git fetch https://github.com/tiann/KernelSU.git "refs/tags/{u}:refs/tags/upstream-{u}" --no-tags
+              git merge --no-edit "refs/tags/upstream-{u}"
+              git tag -a "{c}" -m "Sync upstream {u} with custom patches"
+              git push origin main "{c}"
+              ```
+          """)
+          with open("issue_body.md", "w", encoding="utf-8") as f:
+              f.write(msg)
+          '
+              gh issue create --title "Sync push requires SYNC_PAT: ${UPSTREAM_TAG}" --body-file issue_body.md
+            fi
+            exit 1
+          fi
+
+          if [ "$USING_PAT" != "true" ]; then
+            gh workflow run release.yml --ref "${CUSTOM_TAG}"
+          fi

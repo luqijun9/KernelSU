@@ -5,6 +5,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-manager:
     uses: ./.github/workflows/build-manager.yml
@@ -12,6 +15,8 @@ jobs:
   release:
     needs:
       - build-manager
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
@@ -61,9 +66,43 @@ jobs:
       - name: Display structure of downloaded files
         run: ls -R
 
+      - name: Prepare release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          UPSTREAM_TAG="${TAG%-custom}"
+          curl -fsSL "https://api.github.com/repos/tiann/KernelSU/releases/tags/${UPSTREAM_TAG}" -o upstream_release.json 2>/dev/null || true
+          python3 -c '
+          import json, os, textwrap
+          tag = os.environ["TAG"]
+          body = ""
+          if os.path.exists("upstream_release.json"):
+              try:
+                  with open("upstream_release.json", "r", encoding="utf-8") as f:
+                      body = json.load(f).get("body") or ""
+              except Exception:
+                  body = ""
+          header = textwrap.dedent(f"""\
+              ### Custom Fork Patches ({tag})
+              - **Manager 包名**: `com.kernel`
+              - **签名校验**: 自定义签名配置
+              - **内核修复**: 软重启 / `late-load` 模式下在 `EVENT_POST_FS_DATA` 暂停 `ksu_prune_allowlist`，避免半成品 `packages.list` 误删 Root 授权
+              - **应用内更新源**: 指向 `luqijun9/KernelSU` Releases
+
+              ---
+          """)
+          with open("release_body.md", "w", encoding="utf-8") as f:
+              f.write(header)
+              if body:
+                  f.write("\n" + body.strip() + "\n")
+          '
+          rm -f upstream_release.json
+
       - name: release
         uses: softprops/action-gh-release@v3
         with:
+          body_path: release_body.md
+          make_latest: true
           files: |
             manager/*.apk
             lkm/lkm-*_kernelsu.ko
