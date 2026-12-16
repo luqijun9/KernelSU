@@ -45,11 +45,12 @@ jobs:
         id: target
         env:
           INPUT_TAG: ${{ github.event.inputs.upstream_tag }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
         run: |
           if [ -n "$INPUT_TAG" ]; then
             UPSTREAM_TAG="$INPUT_TAG"
           else
-            UPSTREAM_TAG=$(curl -fsSL "https://api.github.com/repos/tiann/KernelSU/releases/latest" | jq -r '.tag_name')
+            UPSTREAM_TAG=$(gh api repos/tiann/KernelSU/releases/latest --jq '.tag_name')
           fi
 
           if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ] || [[ "$UPSTREAM_TAG" != v* ]]; then
